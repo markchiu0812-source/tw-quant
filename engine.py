@@ -68,6 +68,15 @@ def pick_key(row, keywords):
     return None
 
 
+def safe_round(val, digits=2):
+    if val is None or pd.isna(val):
+        return None
+    v = float(val)
+    if math.isnan(v) or math.isinf(v):
+        return None
+    return round(v, digits)
+
+
 def clean_json(obj):
     if isinstance(obj, dict):
         return {k: clean_json(v) for k, v in obj.items()}
@@ -104,13 +113,68 @@ def extract_ticker_df(raw_df, ticker):
         return pd.DataFrame()
 
 
-def fetch_tw_fundamentals():
-    """Fetch both TWSE (上市) and TPEx (上櫃) Valuation, Monthly Revenue, and Margin."""
+def fetch_finmind_revenue_fallback(sess, missing_codes, revenue):
+    """Fallback to FinMind TaiwanStockMonthRevenue for OTC or missing monthly revenue."""
+    now = datetime.now(TZ_TW)
+    start_str = (now - timedelta(days=520)).strftime("%Y-%m-%d")
+    for c in missing_codes:
+        try:
+            r = sess.get(
+                "https://api.finmindtrade.com/api/v4/data",
+                params={
+                    "dataset": "TaiwanStockMonthRevenue",
+                    "data_id": c,
+                    "start_date": start_str,
+                },
+                timeout=12,
+            )
+            if not r.ok:
+                continue
+            rows = r.json().get("data", [])
+            if not rows:
+                continue
+            cleaned = []
+            for row in rows:
+                yr = parse_num(row.get("revenue_year"))
+                mo = parse_num(row.get("revenue_month"))
+                rev = parse_num(row.get("revenue"))
+                if yr and mo and rev is not None:
+                    cleaned.append((int(yr), int(mo), float(rev)))
+            if not cleaned:
+                continue
+            cleaned.sort()
+            rev_map = {(yr, mo): val for yr, mo, val in cleaned}
+            lat_yr, lat_mo, lat_rev = cleaned[-1]
+
+            prev_yr, prev_mo = (lat_yr - 1, 12) if lat_mo == 1 else (lat_yr, lat_mo - 1)
+            prev_rev = rev_map.get((prev_yr, prev_mo))
+            yoy_rev = rev_map.get((lat_yr - 1, lat_mo))
+
+            mom_pct = ((lat_rev - prev_rev) / prev_rev * 100) if (prev_rev and prev_rev > 0) else None
+            yoy_pct = ((lat_rev - yoy_rev) / yoy_rev * 100) if (yoy_rev and yoy_rev > 0) else None
+
+            cur_cum = sum(val for (yr, mo), val in rev_map.items() if yr == lat_yr and mo <= lat_mo)
+            prev_cum = sum(val for (yr, mo), val in rev_map.items() if yr == lat_yr - 1 and mo <= lat_mo)
+            cum_yoy_pct = ((cur_cum - prev_cum) / prev_cum * 100) if prev_cum > 0 else None
+
+            revenue[c] = {
+                "ym": f"{lat_yr}/{lat_mo:02d}",
+                "yoy_pct": safe_round(yoy_pct, 2),
+                "mom_pct": safe_round(mom_pct, 2),
+                "cum_yoy_pct": safe_round(cum_yoy_pct, 2),
+            }
+            time.sleep(0.18)
+        except Exception as e:
+            print(f"[WARN] FinMind revenue {c} failed: {e}")
+
+
+def fetch_tw_fundamentals(pool):
+    """Fetch TWSE (上市) + TPEx (上櫃) Valuation, Monthly Revenue (with FinMind fallback), and Margin."""
     valuation, revenue, margin = {}, {}, {}
     sess = requests.Session()
     sess.headers.update(HEADERS)
 
-    # --- 1. Valuation: TWSE BWIBBU_ALL + TPEx peratio ---
+    # 1. Valuation: TWSE + TPEx
     try:
         r = sess.get("https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL", timeout=20)
         if r.ok:
@@ -139,7 +203,7 @@ def fetch_tw_fundamentals():
     except Exception as e:
         print(f"[WARN] TPEx peratio failed: {e}")
 
-    # --- 2. Monthly Revenue: TWSE t187ap05_L + TPEx mopsfin_t187ap05_O ---
+    # 2. Monthly Revenue: TWSE + TPEx + FinMind fallback
     rev_urls = [
         ("TWSE", "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"),
         ("TPEx", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"),
@@ -149,18 +213,28 @@ def fetch_tw_fundamentals():
             r = sess.get(url, timeout=20)
             if r.ok:
                 for row in r.json():
-                    code = str(row.get("公司代號", "")).strip()
+                    code = str(pick_key(row, ["公司代號", "SecuritiesCompanyCode", "Code"]) or "").strip()
                     if code:
-                        revenue[code] = {
-                            "ym": str(row.get("資料年月", "")).strip(),
-                            "yoy_pct": parse_num(row.get("營業收入-去年同月增減(%)")),
-                            "mom_pct": parse_num(row.get("營業收入-上月比較增減(%)")),
-                            "cum_yoy_pct": parse_num(row.get("累計營業收入-前期比較增減(%)")),
-                        }
+                        yoy = parse_num(pick_key(row, ["營業收入-去年同月增減(%)", "去年同月增減(%)"]))
+                        mom = parse_num(pick_key(row, ["營業收入-上月比較增減(%)", "上月比較增減(%)"]))
+                        cum = parse_num(pick_key(row, ["累計營業收入-前期比較增減(%)", "前期比較增減(%)"]))
+                        ym_raw = str(pick_key(row, ["資料年月", "年月"]) or "").strip()
+                        if yoy is not None or mom is not None:
+                            revenue[code] = {
+                                "ym": ym_raw,
+                                "yoy_pct": yoy,
+                                "mom_pct": mom,
+                                "cum_yoy_pct": cum,
+                            }
         except Exception as e:
             print(f"[WARN] {label} monthly revenue failed: {e}")
 
-    # --- 3. Margin Trading (融資融券): TWSE MI_MARGN ---
+    missing_rev = [c for c, _, _, _ in pool if revenue.get(c, {}).get("yoy_pct") is None]
+    if missing_rev:
+        print(f"[INFO] Fetching FinMind monthly revenue fallback for {len(missing_rev)} stocks: {missing_rev}")
+        fetch_finmind_revenue_fallback(sess, missing_rev, revenue)
+
+    # 3. Margin Trading: TWSE MI_MARGN
     try:
         r = sess.get("https://openapi.twse.com.tw/v1/exchangeReport/MI_MARGN", timeout=20)
         if r.ok:
@@ -185,7 +259,6 @@ def fetch_tw_fundamentals():
 
 
 def fetch_finmind_chips_for_codes(sess, target_codes, chips, trust_daily):
-    """Fetch 5-day institutional chips from FinMind free API (works for both TWSE & TPEx)."""
     now = datetime.now(TZ_TW)
     start_str = (now - timedelta(days=14)).strftime("%Y-%m-%d")
     for c in target_codes:
@@ -229,7 +302,6 @@ def fetch_finmind_chips_for_codes(sess, target_codes, chips, trust_daily):
 
 
 def fetch_institutional_chips(pool):
-    """Fetch 5-day Institutional Buy/Sell via TWSE T86 (上市) + FinMind (上櫃 & 自動備援)."""
     codes = [c for c, _, _, _ in pool]
     tw_codes = [c for c, _, _, m in pool if m == "TW"]
     two_codes = [c for c, _, _, m in pool if m == "TWO"]
@@ -293,7 +365,6 @@ def fetch_institutional_chips(pool):
             print(f"[WARN] TWSE T86 {ymd} failed: {e}")
             break
 
-    # Fetch OTC (上櫃) stocks via FinMind, and fallback for TWSE if T86 was blocked
     finmind_targets = list(two_codes)
     if found_days == 0:
         print("[INFO] TWSE T86 unavailable; falling back to FinMind for all stocks...")
@@ -314,7 +385,6 @@ def fetch_institutional_chips(pool):
 
 
 def fetch_news(code, name):
-    """Fetch top 3 recent Taiwan financial news headlines from Google News RSS."""
     try:
         q = urllib.parse.quote(f"{name} {code} 台股")
         url = f"https://news.google.com/rss/search?q={q}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
@@ -365,6 +435,7 @@ def compute_indicators(df):
 
     d["Ret20"] = d["Close"].pct_change(20) * 100
     d["Ret60"] = d["Close"].pct_change(60) * 100
+    d["Ret120"] = d["Close"].pct_change(120) * 100
     d["Bias20"] = (d["Close"] - d["MA20"]) / d["MA20"] * 100
     return d
 
@@ -380,10 +451,10 @@ def assess_market_regime(twii_df):
 
     if close > ma20 and ma20 > ma60 and close > ma120:
         regime, label, max_exp = "BULL", "多頭進攻", 90
-        advice = "大盤站穩季線與半年線之上，可依評級積極布局強勢波段股，維持紀律停損。"
+        advice = "大盤站穩月、季、半年線之上，可依評級積極布局強勢波段股，並嚴守 ATR 動態停損。"
     elif close < ma60 and ma20 < ma60:
         regime, label, max_exp = "BEAR", "空頭警戒（Kill Switch）", 25
-        advice = "大盤跌破季線且月線下彎，系統啟動風控鎖定，暫停積極追買，優先保留現金與檢視持股停損。"
+        advice = "大盤跌破季線且月線下彎，系統啟動風控鎖定，壓抑新進追買訊號，優先保留現金與控管停損。"
     else:
         regime, label, max_exp = "NEUTRAL", "震盪整理", 55
         advice = "大盤處於多空拉鋸區間，不追乖離過大的急漲股，改以低基期拉回與投信連買股分批應對。"
@@ -408,7 +479,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
     prev = df_ind.iloc[-2]
     close = float(last["Close"])
     chg_pct = (close - float(prev["Close"])) / float(prev["Close"]) * 100
-    ma5, ma20, ma60 = float(last["MA5"]), float(last["MA20"]), float(last["MA60"])
+    ma20, ma60 = float(last["MA20"]), float(last["MA60"])
     ma20_prev5 = float(df_ind["MA20"].iloc[-6])
     rsi = float(last["RSI14"])
     atr = float(last["ATR14"])
@@ -423,7 +494,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
 
     reasons, risks = [], []
 
-    # --- 1. 基本面與估值 (滿分 30) ---
+    # 1. 基本面與估值 (滿分 30)
     f_score = 12.0
     yoy = rev_info.get("yoy_pct")
     cum_yoy = rev_info.get("cum_yoy_pct")
@@ -464,7 +535,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
         reasons.append(f"現金殖利率約 {dy:.1f}%，具下檔保護")
     f_score = max(0.0, min(30.0, f_score))
 
-    # --- 2. 籌碼面 (滿分 30) ---
+    # 2. 籌碼面 (滿分 30)
     c_score = 14.0
     f5 = chip_info.get("foreign_5d", 0)
     t5 = chip_info.get("trust_5d", 0)
@@ -497,7 +568,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
         risks.append(f"單日融資暴增 +{m_chg:.1f}% 且法人倒貨，籌碼凌亂")
     c_score = max(0.0, min(30.0, c_score))
 
-    # --- 3. 技術趨勢與相對強度 (滿分 25) ---
+    # 3. 技術趨勢與相對強度 (滿分 25)
     t_score = 8.0
     if close > ma20 and ma20 > ma60 and ma20 > ma20_prev5:
         t_score += 8
@@ -528,7 +599,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
         t_score += 2
     t_score = max(0.0, min(25.0, t_score))
 
-    # --- 4. 風控與進場位置品質 (滿分 15) ---
+    # 4. 風控與進場位置品質 (滿分 15)
     r_score = 10.0
     if turnover_m < 100:
         r_score -= 6
@@ -547,8 +618,8 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
 
     total_score = round(f_score + c_score + t_score + r_score, 1)
 
-    stop_loss = round(max(close - 2.0 * atr, close * 0.88), 2)
-    take_profit = round(close + 3.5 * atr, 2)
+    stop_loss = round(max(close - 2.2 * atr, close * 0.86), 2)
+    take_profit = round(close + 3.8 * atr, 2)
     entry_low = round(min(close, max(ma20 * 0.99, close - 0.6 * atr)), 2)
     entry_high = round(min(close * 1.015, ma20 * 1.06) if close > ma20 else close * 1.01, 2)
     if entry_low > entry_high:
@@ -560,9 +631,10 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
     rr_ratio = round(reward_pct / max(stop_pct, 0.1), 2)
     pos_size_pct = round(min(20.0, (1.5 / max(stop_pct, 1.0)) * 100), 1)
 
-    if total_score >= 74 and regime != "BEAR" and bias20 <= 12 and close > ma20:
+    # 先判定純個股評級，再套用大盤 Kill Switch（修正空頭觀望標籤）
+    if total_score >= 74 and bias20 <= 12 and close > ma20:
         action, action_label = "STRONG_BUY", "偏多進場"
-    elif total_score >= 62 and regime != "BEAR":
+    elif total_score >= 62:
         action, action_label = "WATCH_BUY", "拉回留意"
     elif total_score >= 46:
         action, action_label = "HOLD", "區間觀望"
@@ -571,11 +643,28 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
     else:
         action, action_label = "SELL", "轉弱避開"
 
+    suppressed = False
     if regime == "BEAR" and action in ("STRONG_BUY", "WATCH_BUY"):
+        suppressed = True
         action, action_label = "HOLD", "空頭觀望"
-        risks.insert(0, "大盤處於空頭警戒，系統強制壓抑買進訊號")
+        risks.insert(0, "大盤處於空頭警戒（Kill Switch），系統強制壓抑買進訊號")
 
     spark = [round(float(x), 2) for x in df_ind["Close"].tail(30).tolist()]
+
+    # 近 60 交易日完整 K 線資料：[日期, 開, 高, 低, 收, 量(張), MA5, MA20, MA60]
+    ohlcv = []
+    for idx_dt, r in df_ind.tail(60).iterrows():
+        ohlcv.append([
+            str(idx_dt.date()),
+            safe_round(r["Open"], 2),
+            safe_round(r["High"], 2),
+            safe_round(r["Low"], 2),
+            safe_round(r["Close"], 2),
+            int(round(float(r["Volume"]) / 1000.0)) if not pd.isna(r["Volume"]) else 0,
+            safe_round(r["MA5"], 2),
+            safe_round(r["MA20"], 2),
+            safe_round(r["MA60"], 2),
+        ])
 
     return {
         "code": code,
@@ -585,6 +674,7 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
         "price": round(close, 2),
         "change_pct": round(chg_pct, 2),
         "score": total_score,
+        "suppressed": suppressed,
         "scores": {
             "fundamental": round(f_score, 1),
             "chip": round(c_score, 1),
@@ -628,10 +718,19 @@ def score_stock(code, name, sector, market, df_ind, twii_ind, val_info, rev_info
         "reasons": reasons[:4] or ["各項指標維持中性水準"],
         "risks": risks[:3] or ["無顯著異常警訊，仍需嚴守停損紀律"],
         "sparkline": spark,
+        "ohlcv": ohlcv,
     }
 
 
 def run_portfolio_backtest(stock_dfs, twii_ind, bench_df):
+    """
+    Optimized Realistic Taiwan Portfolio Backtest:
+    - Monthly rebalance (every 20 trading days) to eliminate tax/fee drag
+    - Rank buffer (hysteresis): Buy Top 5, retain existing holdings if still in Top 10 & > MA60
+    - Tiered Market Filter: >MA60 => 5 slots (100%); MA120~MA60 => 2 slots (40%); <MA120 & MA20<MA60 => 0 slots (cash)
+    - Daily trailing stop: max(Peak - 3.0*ATR14, Peak * 0.85)
+    - Real TW costs: Buy 0.0855% fee + 0.1% slippage; Sell 0.0855% fee + 0.3% tax + 0.1% slippage
+    """
     BUY_COST = 0.000855 + 0.001
     SELL_COST = 0.000855 + 0.003 + 0.001
 
@@ -648,7 +747,15 @@ def run_portfolio_backtest(stock_dfs, twii_ind, bench_df):
 
     bench_start = float(bench_df.loc[dates[0], "Close"])
 
+    def sell_position(c, price):
+        nonlocal cash
+        pos = holdings.pop(c)
+        cash += pos["shares"] * price * (1 - SELL_COST)
+        ret = (price * (1 - SELL_COST)) / (pos["entry_price"] * (1 + BUY_COST)) - 1
+        trades_pnl.append(ret)
+
     for i, dt in enumerate(dates):
+        # 1. Daily ATR trailing stop check
         to_sell = []
         for c, pos in holdings.items():
             df = stock_dfs.get(c)
@@ -658,33 +765,40 @@ def run_portfolio_backtest(stock_dfs, twii_ind, bench_df):
             price = float(row["Close"])
             atr = float(row["ATR14"]) if not pd.isna(row["ATR14"]) else price * 0.03
             pos["peak_price"] = max(pos["peak_price"], price)
-            pos["stop_price"] = max(pos["stop_price"], pos["peak_price"] - 2.2 * atr)
+            trail_stop = max(pos["peak_price"] - 3.0 * atr, pos["peak_price"] * 0.85)
+            pos["stop_price"] = max(pos["stop_price"], trail_stop)
             if price <= pos["stop_price"]:
                 to_sell.append((c, price))
 
         for c, price in to_sell:
-            pos = holdings.pop(c)
-            cash += pos["shares"] * price * (1 - SELL_COST)
-            ret = (price * (1 - SELL_COST)) / (pos["entry_price"] * (1 + BUY_COST)) - 1
-            trades_pnl.append(ret)
+            sell_position(c, price)
 
-        if i % 5 == 0:
+        # 2. Monthly Rebalance (every 20 trading days) with Rank Buffer
+        if i % 20 == 0:
             twii_row = twii_ind.loc[dt]
-            bull_market = float(twii_row["Close"]) > float(twii_row["MA60"])
+            tw_c = float(twii_row["Close"])
+            tw_ma20 = float(twii_row["MA20"])
+            tw_ma60 = float(twii_row["MA60"])
+            tw_ma120 = float(twii_row["MA120"]) if not pd.isna(twii_row["MA120"]) else tw_ma60
 
-            if not bull_market:
+            if tw_c > tw_ma60:
+                target_slots, target_invest_ratio = 5, 1.0
+            elif tw_c > tw_ma120 or tw_ma20 >= tw_ma60:
+                target_slots, target_invest_ratio = 2, 0.45
+            else:
+                target_slots, target_invest_ratio = 0, 0.0
+
+            if target_slots == 0:
                 for c in list(holdings.keys()):
                     df = stock_dfs.get(c)
                     if df is not None and dt in df.index:
-                        price = float(df.loc[dt, "Close"])
-                        pos = holdings.pop(c)
-                        cash += pos["shares"] * price * (1 - SELL_COST)
-                        ret = (price * (1 - SELL_COST)) / (pos["entry_price"] * (1 + BUY_COST)) - 1
-                        trades_pnl.append(ret)
+                        sell_position(c, float(df.loc[dt, "Close"]))
             else:
-                tw_r20 = float(twii_row["Ret20"])
-                tw_r60 = float(twii_row["Ret60"])
-                candidates = []
+                tw_r20 = float(twii_row["Ret20"]) if not pd.isna(twii_row["Ret20"]) else 0.0
+                tw_r60 = float(twii_row["Ret60"]) if not pd.isna(twii_row["Ret60"]) else 0.0
+                tw_r120 = float(twii_row["Ret120"]) if not pd.isna(twii_row["Ret120"]) else tw_r60
+
+                ranked = []
                 for c, df in stock_dfs.items():
                     if dt not in df.index:
                         continue
@@ -692,43 +806,58 @@ def run_portfolio_backtest(stock_dfs, twii_ind, bench_df):
                     if pd.isna(r["MA60"]) or pd.isna(r["RSI14"]) or pd.isna(r["ATR14"]):
                         continue
                     close = float(r["Close"])
-                    if close > float(r["MA20"]) and float(r["MA20"]) > float(r["MA60"]):
+                    if close > float(r["MA60"]):
+                        r20 = float(r["Ret20"]) if not pd.isna(r["Ret20"]) else 0.0
+                        r60 = float(r["Ret60"]) if not pd.isna(r["Ret60"]) else 0.0
+                        r120 = float(r["Ret120"]) if not pd.isna(r["Ret120"]) else r60
+                        mom = (r20 - tw_r20) * 0.25 + (r60 - tw_r60) * 0.45 + (r120 - tw_r120) * 0.30
                         bias = float(r["Bias20"])
-                        rsi = float(r["RSI14"])
-                        if bias <= 12 and 45 <= rsi <= 76:
-                            rs_score = (float(r["Ret20"]) - tw_r20) * 0.5 + (float(r["Ret60"]) - tw_r60) * 0.5
-                            candidates.append((rs_score, c, close, float(r["ATR14"])))
+                        entry_ok = (close > float(r["MA20"]) and float(r["MA20"]) > float(r["MA60"]) and bias <= 18 and 42 <= float(r["RSI14"]) <= 80)
+                        ranked.append((mom, c, close, float(r["ATR14"]), entry_ok))
 
-                candidates.sort(reverse=True)
-                target_codes = [x[1] for x in candidates[:5]]
+                ranked.sort(reverse=True)
+                keep_buffer = {x[1] for x in ranked[:10]}
+                rank_pos = {x[1]: idx for idx, x in enumerate(ranked)}
 
+                # Sell holdings that broke MA60 or dropped out of Top 10
                 for c in list(holdings.keys()):
-                    if c not in target_codes:
+                    if c not in keep_buffer:
                         df = stock_dfs.get(c)
                         if df is not None and dt in df.index:
-                            price = float(df.loc[dt, "Close"])
-                            pos = holdings.pop(c)
-                            cash += pos["shares"] * price * (1 - SELL_COST)
-                            ret = (price * (1 - SELL_COST)) / (pos["entry_price"] * (1 + BUY_COST)) - 1
-                            trades_pnl.append(ret)
+                            sell_position(c, float(df.loc[dt, "Close"]))
 
-                slots = 5 - len(holdings)
-                if slots > 0:
-                    for _, c, price, atr in candidates[:5]:
-                        if c in holdings or slots <= 0:
-                            continue
-                        alloc = cash / slots
-                        if alloc > 10_000:
+                # Trim excess slots if market shifted to defensive
+                if len(holdings) > target_slots:
+                    held_sorted = sorted(holdings.keys(), key=lambda c: rank_pos.get(c, 999))
+                    for c in held_sorted[target_slots:]:
+                        df = stock_dfs.get(c)
+                        if df is not None and dt in df.index:
+                            sell_position(c, float(df.loc[dt, "Close"]))
+
+                # Buy new entries from Top candidates up to target_slots
+                total_eq = cash + sum(
+                    pos["shares"] * float(stock_dfs[c].loc[dt, "Close"])
+                    for c, pos in holdings.items()
+                    if c in stock_dfs and dt in stock_dfs[c].index
+                )
+                target_per_slot = (total_eq * target_invest_ratio) / target_slots
+                slots_left = target_slots - len(holdings)
+
+                if slots_left > 0:
+                    buy_candidates = [x for x in ranked if x[4] and x[1] not in holdings]
+                    for _, c, price, atr, _ in buy_candidates[:slots_left]:
+                        alloc = min(cash, target_per_slot)
+                        if alloc > 15_000:
                             shares = (alloc * (1 - BUY_COST)) / price
                             cash -= alloc
                             holdings[c] = {
                                 "shares": shares,
                                 "entry_price": price,
                                 "peak_price": price,
-                                "stop_price": price - 2.2 * atr,
+                                "stop_price": max(price - 3.0 * atr, price * 0.85),
                             }
-                            slots -= 1
 
+        # 3. Mark to market
         equity = cash
         for c, pos in holdings.items():
             df = stock_dfs.get(c)
@@ -779,6 +908,7 @@ def run_portfolio_backtest(stock_dfs, twii_ind, bench_df):
         "win_rate_pct": round(win_rate, 1),
         "profit_factor": round(profit_factor, 2),
         "total_trades": len(trades_pnl),
+        "strategy_note": "月頻輪動（前5強買進、前10強續抱緩衝）＋3x ATR 移動停損＋階梯式大盤風控",
         "cost_note": "已扣除台股 6 折手續費、0.3% 證交稅與單邊 0.1% 滑價",
         "equity_curve": curve,
     }
@@ -790,10 +920,10 @@ def write_markdown_report(payload):
     stocks = payload["stocks"]
 
     lines = [
-        f"# 台股多因子量化戰情報告",
+        "# 台股多因子量化戰情報告",
         f"> 更新時間：{payload['updated_at']}（台北時間）｜追蹤標的：{len(stocks)} 檔上市櫃主流股",
         "",
-        f"## 1. 大盤體溫計（加權指數 `^TWII`）",
+        "## 1. 大盤體溫計（加權指數 `^TWII`）",
         f"- **燈號判定**：**{m['label']}**（建議最高總持股上限：`{m['max_exposure_pct']}%`）",
         f"- **收盤點位**：`{m['close']}`（{m['change_pct']:+.2f}%）｜月線 `{m['ma20']}`｜季線 `{m['ma60']}`",
         f"- **操作策略**：{m['advice']}",
@@ -825,6 +955,7 @@ def write_markdown_report(payload):
     if bt:
         lines.extend([
             "## 4. 策略歷史回測驗證（vs 0050）",
+            f"- **策略規則**：{bt.get('strategy_note', '')}",
             f"- **回測期間**：`{bt['start_date']}` ～ `{bt['end_date']}`（約 {bt['years']} 年）",
             f"- **策略累積報酬 / 年化**：**{bt['total_return_pct']:+.2f}%**（年化 **{bt['cagr_pct']:+.2f}%**）",
             f"- **0050 同期累積 / 年化**：{bt['benchmark_0050_return_pct']:+.2f}%（年化 {bt['benchmark_0050_cagr_pct']:+.2f}%）",
@@ -852,13 +983,13 @@ def main():
 
     market_info, twii_ind = assess_market_regime(twii_df)
 
-    print("[2/5] Fetching TWSE + TPEx OpenAPI fundamentals & margin...")
-    valuation, revenue, margin = fetch_tw_fundamentals()
+    print("[2/5] Fetching TWSE + TPEx OpenAPI fundamentals & FinMind fallback...")
+    valuation, revenue, margin = fetch_tw_fundamentals(STOCK_POOL)
 
     print("[3/5] Fetching 5-day institutional chips (TWSE T86 + FinMind)...")
     chips = fetch_institutional_chips(STOCK_POOL)
 
-    print("[4/5] Scoring stocks & running 3Y portfolio backtest...")
+    print("[4/5] Scoring stocks & running optimized 3Y portfolio backtest...")
     stock_dfs = {}
     results = []
     for code, name, sector, market in STOCK_POOL:
